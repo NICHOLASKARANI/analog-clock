@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>horizon · smooth analog clock</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            background: linear-gradient(145deg, #2b3a4a 0%, #1d2a35 100%);
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+        }
+
+        .card {
+            background: rgba(22, 30, 38, 0.75);
+            backdrop-filter: blur(4px);
+            border-radius: 3.5rem 3.5rem 2.5rem 2.5rem;
+            padding: 2.5rem 2rem 2rem 2rem;
+            box-shadow: 0 30px 40px -15px rgba(0,0,0,0.6), inset 0 1px 3px rgba(255,255,255,0.1);
+        }
+
+        /* square container — perfect 1:1 */
+        .scene {
+            width: min(72vmin, 420px);
+            height: min(72vmin, 420px);
+            background: radial-gradient(circle at 30% 30%, #f0ead8, #c9bd9f);
+            border-radius: 48px;
+            box-shadow: 
+                0 20px 30px -5px rgba(0,0,0,0.7),
+                0 0 0 1px rgba(255, 255, 240, 0.25) inset,
+                0 10px 20px -5px rgba(0,0,0,0.5) inset;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: box-shadow 0.2s;
+        }
+
+        /* canvas occupies 90% of scene – leaves soft border */
+        #clockCanvas {
+            width: 90%;
+            height: 90%;
+            display: block;
+            border-radius: 50%;
+            filter: drop-shadow(0 12px 18px rgba(0, 0, 0, 0.5));
+            box-shadow: 
+                0 0 0 2px #dacbaa,
+                0 0 0 6px #302b22,
+                0 18px 30px -8px black;
+            background: transparent;  /* dial painted via canvas */
+            cursor: pointer;
+        }
+
+        .button-wrapper {
+            display: flex;
+            justify-content: center;
+            margin-top: 1.8rem;
+        }
+
+        #startPauseBtn {
+            background: #e7dcc8;
+            border: none;
+            border-bottom: 5px solid #897b62;
+            font-size: 1.8rem;
+            font-weight: 600;
+            letter-spacing: 1px;
+            padding: 0.75rem 2.8rem;
+            border-radius: 60px;
+            color: #1f2a33;
+            box-shadow: 0 12px 18px -8px #0f1419, 0 3px 0 0 #4d4536 inset;
+            transition: all 0.08s ease-out;
+            cursor: pointer;
+            width: fit-content;
+            min-width: 200px;
+            text-transform: uppercase;
+            font-family: inherit;
+        }
+
+        #startPauseBtn:active {
+            transform: translateY(4px);
+            border-bottom-width: 2px;
+            box-shadow: 0 6px 10px -6px #0f1419, 0 2px 0 0 #4d4536 inset;
+        }
+
+        /* subtle hint */
+        .footnote {
+            text-align: center;
+            margin-top: 1rem;
+            color: #a9b7c6;
+            font-size: 0.8rem;
+            letter-spacing: 0.5px;
+            opacity: 0.7;
+        }
+    </style>
+</head>
+<body>
+<div class="card">
+    <!-- centered square scene container -->
+    <div class="scene">
+        <canvas id="clockCanvas" width="600" height="600"></canvas>
+    </div>
+
+    <!-- start button (also pause/resume, but requirement: start clock) -->
+    <div class="button-wrapper">
+        <button id="startPauseBtn">▶ start</button>
+    </div>
+    <div class="footnote">original design · smooth sweep</div>
+</div>
+
+<script>
+(function() {
+    // ----- canvas & context -----
+    const canvas = document.getElementById('clockCanvas');
+    const ctx = canvas.getContext('2d');
+
+    // ----- button and state -----
+    const startBtn = document.getElementById('startPauseBtn');
+    let animationId = null;
+    let clockRunning = false;      // whether animation loop is active
+    let startTimestamp = null;      // used to keep 30s cycle continuous
+
+    // ----- time offset: we want a 30‑second seamless loop -----
+    // Instead of real system time, we define a virtual "cycle time"
+    // that wraps every 30 seconds. We'll use performance.now as a base,
+    // but reset startOffset when paused/resumed to keep continuity.
+    let cycleOffset = 0;            // milliseconds from start of current cycle
+    const CYCLE_DURATION = 30000;   // 30 seconds in ms
+
+    // base reference time when animation runs (performance.now snapshot)
+    let baseReferenceTime = null;
+
+    // ---- helpers: map cycle time (0 … 30s) to clock angles ----
+    function getAnglesFromCycle(cycleMs) {
+        // cycleMs loops 0 … 30000
+        // second hand makes full turn in 30 sec → 360° per cycle
+        const secondsAngle = (cycleMs / CYCLE_DURATION) * 2 * Math.PI;  // 0→2π
+
+        // minute hand: in a real clock, 1 hour = 3600 sec. Here we want proportional
+        // movement: minute hand moves 1/60 of circle per minute (3600s).
+        // Within a 30s cycle, minute hand should advance (30/3600)=1/120 of full circle.
+        // So minute hand angular speed = secondsAngle / 60 ? exactly:
+        const minuteAngle = secondsAngle / 60;   // because 1/60 of second speed
+        // hour hand: moves 1/12 per hour → relative to minute: hour speed = minuteSpeed/12
+        const hourAngle = minuteAngle / 12;
+
+        return { secondsAngle, minuteAngle, hourAngle };
+    }
+
+    // ---- draw original realistic clock (no branding) ----
+    function drawClock(secondsAngle, minuteAngle, hourAngle) {
+        const w = canvas.width;
+        const h = canvas.height;
+        const radius = w * 0.42;        // leave margins
+        const centerX = w / 2;
+        const centerY = h / 2;
+
+        ctx.clearRect(0, 0, w, h);
+
+        // ----- dial face with subtle 3D recess -----
+        ctx.save();
+
+        // base metal-like dial (gradient + tiny noise texture)
+        const dialGrad = ctx.createRadialGradient(centerX-12, centerY-12, radius*0.1, centerX+8, centerY+8, radius*1.2);
+        dialGrad.addColorStop(0, '#f3efdf');
+        dialGrad.addColorStop(0.5, '#ddcfb1');
+        dialGrad.addColorStop(1, '#ab9e82');
+        ctx.beginPath();
+        ctx.arc(centerX, centerY, radius, 0, 2 * Math.PI);
+        ctx.fillStyle = dialGrad;
+        ctx.fill();
+
+        // inner recessed ring
+        ctx.shadowColor = 'rgba(0,0,0,0.25)';
+        ctx.shadowBlur = 14;
+        ctx.shadowOffsetX = 2;
+        ctx.shadowOffsetY = 2;
+        ctx.beginPath();
+        ctx.arc(centerX, centerY, radius-6, 0, 2 * Math.PI);
+        ctx.strokeStyle = '#b3a386';
+        ctx.lineWidth = 3.5;
+        ctx.stroke();
+
+        // chamfered edge (thin highlight)
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetX = -1;
+        ctx.shadowOffsetY = -1;
+        ctx.beginPath();
+        ctx.arc(centerX, centerY, radius-3, 0, 2 * Math.PI);
+        ctx.strokeStyle = '#efe9d2';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        // reset shadow for markers
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 0;
+
+        // ----- hour markers (original design) -----
+        for (let i = 0; i < 12; i++) {
+            const angle = (i / 12) * 2 * Math.PI - Math.PI / 2; // start at 12 o'clock
+            const outerX = centerX + Math.cos(angle) * (radius - 16);
+            const outerY = centerY + Math.sin(angle) * (radius - 16);
+            const innerX = centerX + Math.cos(angle) * (radius - 32);
+            const innerY = centerY + Math.sin(angle) * (radius - 32);
+
+            // double marker – trapezoidal feel
+            ctx.beginPath();
+            ctx.moveTo(centerX + Math.cos(angle - 0.02) * (radius - 14), centerY + Math.sin(angle - 0.02) * (radius - 14));
+            ctx.lineTo(centerX + Math.cos(angle + 0.02) * (radius - 14), centerY + Math.sin(angle + 0.02) * (radius - 14));
+            ctx.lineTo(centerX + Math.cos(angle) * (radius - 32), centerY + Math.sin(angle) * (radius - 32));
+            ctx.closePath();
+            ctx.fillStyle = '#3e3a30';
+            ctx.shadowColor = '#1e1b14';
+            ctx.shadowBlur = 6;
+            ctx.shadowOffsetY = 2;
+            ctx.fill();
+
+            // tiny index dot for every 5 min (just for texture)
+            if (i % 3 === 2) {
+                ctx.beginPath();
+                ctx.arc(outerX, outerY, 3, 0, 2*Math.PI);
+                ctx.fillStyle = '#655c48';
+                ctx.shadowBlur = 8;
+                ctx.fill();
+            }
+        }
+
+        // minute track (discreet dots)
+        ctx.shadowBlur = 2;
+        for (let i = 0; i < 60; i++) {
+            if (i % 5 === 0) continue; // already hour markers
+            const angle = (i / 60) * 2 * Math.PI - Math.PI / 2;
+            const dotX = centerX + Math.cos(angle) * (radius - 20);
+            const dotY = centerY + Math.sin(angle) * (radius - 20);
+            ctx.beginPath();
+            ctx.arc(dotX, dotY, 1.4, 0, 2*Math.PI);
+            ctx.fillStyle = '#433f33';
+            ctx.fill();
+        }
+
+        // subtle inner circle (depth)
+        ctx.shadowBlur = 10;
+        ctx.shadowColor = '#9d9079';
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 2;
+        ctx.beginPath();
+        ctx.arc(centerX, centerY, radius-42, 0, 2 * Math.PI);
+        ctx.fillStyle = '#dacdb2';
+        ctx.fill();
+
+        // ---- HANDS (with smooth shadows and realistic proportions) ----
+
+        // ---- hour hand ----
+        ctx.save();
+        ctx.translate(centerX, centerY);
+        ctx.rotate(hourAngle);
+        ctx.shadowColor = '#201f1a';
+        ctx.shadowBlur = 18;
+        ctx.shadowOffsetX = 4;
+        ctx.shadowOffsetY = 4;
+        // broad, tapered hour hand
+        ctx.beginPath();
+        ctx.moveTo(-10, -8);
+        ctx.lineTo(0, -radius * 0.55);
+        ctx.lineTo(10, -8);
+        ctx.closePath();
+        ctx.fillStyle = '#2c3e4c';
+        ctx.fill();
+        // accent line
+        ctx.shadowBlur = 6;
+        ctx.beginPath();
+        ctx.moveTo(-4, -12);
+        ctx.lineTo(0, -radius * 0.48);
+        ctx.lineTo(4, -12);
+        ctx.fillStyle = '#587a8f';
+        ctx.fill();
+        ctx.restore();
+
+        // ---- minute hand ----
+        ctx.save();
+        ctx.translate(centerX, centerY);
+        ctx.rotate(minuteAngle);
+        ctx.shadowColor = '#1e2b2b';
+        ctx.shadowBlur = 18;
+        ctx.shadowOffsetX = 3;
+        ctx.shadowOffsetY = 5;
+        ctx.beginPath();
+        ctx.moveTo(-7, -10);
+        ctx.lineTo(0, -radius * 0.7);
+        ctx.lineTo(7, -10);
+        ctx.closePath();
+        ctx.fillStyle = '#34495e';
+        ctx.fill();
+        // thin reflective line
+        ctx.shadowBlur = 5;
+        ctx.beginPath();
+        ctx.moveTo(-3, -15);
+        ctx.lineTo(0, -radius * 0.62);
+        ctx.lineTo(3, -15);
+        ctx.fillStyle = '#a5baca';
+        ctx.fill();
+        ctx.restore();
+
+        // ---- second hand (sweep) with elegant tail ----
+        ctx.save();
+        ctx.translate(centerX, centerY);
+        ctx.rotate(secondsAngle);
+        ctx.shadowColor = '#2c170e';
+        ctx.shadowBlur = 18;
+        ctx.shadowOffsetX = 2;
+        ctx.shadowOffsetY = 4;
+        // main blade
+        ctx.beginPath();
+        ctx.moveTo(-2, 12);
+        ctx.lineTo(0, -radius * 0.75);
+        ctx.lineTo(2, 12);
+        ctx.closePath();
+        ctx.fillStyle = '#bf5b3a';
+        ctx.fill();
+
+        // counterweight / tail detail
+        ctx.shadowBlur = 14;
+        ctx.beginPath();
+        ctx.arc(0, 14, 6, 0, 2*Math.PI);
+        ctx.fillStyle = '#3f2d26';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, 14, 3, 0, 2*Math.PI);
+        ctx.fillStyle = '#d68b67';
+        ctx.fill();
+
+        // tip circle
+        ctx.beginPath();
+        ctx.arc(0, -radius * 0.78, 6, 0, 2*Math.PI);
+        ctx.fillStyle = '#d67a4c';
+        ctx.shadowBlur = 22;
+        ctx.fill();
+        ctx.restore();
+
+        // center post (elevated)
+        ctx.shadowBlur = 16;
+        ctx.shadowColor = '#2b211d';
+        ctx.beginPath();
+        ctx.arc(centerX, centerY, 14, 0, 2*Math.PI);
+        ctx.fillStyle = '#4d423b';
+        ctx.fill();
+        ctx.shadowBlur = 8;
+        ctx.beginPath();
+        ctx.arc(centerX, centerY, 8, 0, 2*Math.PI);
+        ctx.fillStyle = '#c9b8a4';
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.beginPath();
+        ctx.arc(centerX, centerY, 4, 0, 2*Math.PI);
+        ctx.fillStyle = '#e6d7be';
+        ctx.fill();
+    }
+
+    // ---- animation loop (seamless 30s cycle) ----
+    function updateClock() {
+        if (!clockRunning) return;
+
+        const now = performance.now();
+        // elapsed time since baseReferenceTime (when animation started / resumed)
+        const elapsed = now - baseReferenceTime;
+        // cycleOffset ensures we continue from previous paused position
+        const totalCycleMs = (cycleOffset + elapsed) % CYCLE_DURATION;
+
+        const angles = getAnglesFromCycle(totalCycleMs);
+        drawClock(angles.secondsAngle, angles.minuteAngle, angles.hourAngle);
+
+        // request next frame
+        animationId = requestAnimationFrame(updateClock);
+    }
+
+    // ---- start / pause logic ----
+    function startClock() {
+        if (clockRunning) return; // already running
+
+        // if baseReferenceTime is null (first start), set cycleOffset = 0? we want 0 offset? 
+        // to begin at a natural time (e.g., 12:00:00), we can set cycleOffset=0.
+        // But we want original always consistent, so start from 0.
+        if (baseReferenceTime === null) {
+            cycleOffset = 0;        // start at 12:00 (all hands up)
+        }
+        baseReferenceTime = performance.now() - cycleOffset; // so that now - baseRef = cycleOffset
+        clockRunning = true;
+        startBtn.textContent = '⏸ pause';
+        animationId = requestAnimationFrame(updateClock);
+    }
+
+    function pauseClock() {
+        if (!clockRunning) return;
+
+        // before stopping, capture current cycle offset so we can resume from same position
+        const now = performance.now();
+        const elapsed = now - baseReferenceTime;
+        cycleOffset = (cycleOffset + elapsed) % CYCLE_DURATION;
+        baseReferenceTime = null;   // not needed while paused
+
+        clockRunning = false;
+        startBtn.textContent = '▶ start';
+        if (animationId) {
+            cancelAnimationFrame(animationId);
+            animationId = null;
+        }
+
+        // keep static frame (draw current cycleOffset)
+        const angles = getAnglesFromCycle(cycleOffset);
+        drawClock(angles.secondsAngle, angles.minuteAngle, angles.hourAngle);
+    }
+
+    // toggle with button
+    startBtn.addEventListener('click', () => {
+        if (clockRunning) {
+            pauseClock();
+        } else {
+            startClock();
+        }
+    });
+
+    // ---- initialize static clock (without animation) at 12:00 ----
+    function initStatic() {
+        const initialAngles = getAnglesFromCycle(0);  // 12:00
+        drawClock(initialAngles.secondsAngle, initialAngles.minuteAngle, initialAngles.hourAngle);
+        // ensure text and state are consistent
+        startBtn.textContent = '▶ start';
+        clockRunning = false;
+        baseReferenceTime = null;
+        cycleOffset = 0; // start at zero
+    }
+
+    initStatic();
+
+    // optional: double click canvas toggles start/pause (extra usability)
+    canvas.addEventListener('dblclick', () => {
+        startBtn.click();
+    });
+
+    // ensure if tab hidden etc, still smooth, no special handling needed
+    // For vercel / github – one file, no external assets
+})();
+</script>
+</body>
+</html>
